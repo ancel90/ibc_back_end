@@ -110,10 +110,25 @@ module.exports = async (req, res) => {
 
     const aTraiter = detail.filter(j => j.statut === 'a_traiter').length;
 
+    // Narratifs du jour : le jour le plus récent entièrement à jour doit avoir son document
+    // dans la collection narratifs. Sinon son étape devient 'narratifs' (le statut reste 'a_jour').
+    let narratifsManquants = false;
+    const premierAJour = detail.find(j => j.statut === 'a_jour');
+    if (premierAJour) {
+      const doc = await database
+        .collection('narratifs')
+        .findOne({ _id: premierAJour.date }, { projection: { _id: 1 } });
+      if (!doc) {
+        premierAJour.etape = 'narratifs';
+        narratifsManquants = true;
+      }
+    }
+
     return res.status(200).json({
       success: true,
-      a_jour: aTraiter === 0,
+      a_jour: aTraiter === 0 && !narratifsManquants,
       a_traiter: aTraiter,
+      narratifs_manquants: narratifsManquants,
       jours: detail
     });
 
