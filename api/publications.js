@@ -36,7 +36,7 @@ module.exports = async (req, res) => {
         .limit(1)
         .toArray();
       if (dernier.length === 0) {
-        return res.status(200).json({ success: true, date: null, favorables: [], defavorables: [] });
+        return res.status(200).json({ success: true, date: null, favorables: [], defavorables: [], narratifs: [] });
       }
       date = dernier[0]._id;
     }
@@ -47,11 +47,24 @@ module.exports = async (req, res) => {
       .find({}, { projection: { _id: 0 } })
       .toArray();
 
+    // Narratifs du jour (revue de presse), avec le nombre d'articles rattachés à chacun
+    const docNarratifs = await database
+      .collection('narratifs')
+      .findOne({ _id: String(date) });
+
+    const narratifs = ((docNarratifs && docNarratifs.narratifs) || []).map((n) => ({
+      id: n.id,
+      texte: n.texte,
+      note: n.note,
+      nb_articles: articles.filter((a) => a.narratif === n.id).length
+    }));
+
     return res.status(200).json({
       success: true,
       date,
       favorables: articles.filter(a => a.favorable === 1),
-      defavorables: articles.filter(a => a.favorable === -1)
+      defavorables: articles.filter(a => a.favorable === -1),
+      narratifs
     });
 
   } catch (error) {
