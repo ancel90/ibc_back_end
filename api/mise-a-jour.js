@@ -1,7 +1,7 @@
 const { MongoClient } = require('mongodb');
 const { accesUtilisateur, cors } = require('../lib/securite');
 const { calculerResume } = require('../lib/calcul-resume');
-const { copierDansBibliotheque } = require('../lib/bibliotheque'); // BIBLIOTHÈQUE
+const { copierDansBibliotheque, versBibliotheque } = require('../lib/bibliotheque'); // BIBLIOTHÈQUE
 
 const uri = process.env.MONGODB_URI;
 const geminiKey = process.env.GEMINI_API_KEY;
@@ -29,6 +29,13 @@ const LONGUEUR_TITRE_NARRATIFS = 150; // caractères conservés par titre
 const MIN_ARTICLES_NARRATIFS = 5;     // en dessous, pas de narratifs ce jour-là
 const DELAI_NARRATIFS_MS = 45000;     // durée maximale d'une requête Gemini pour les narratifs
 const BUDGET_NARRATIFS_MS = 55000;    // durée maximale de l'étape narratifs
+
+// Classement des articles du jour dans les narratifs
+const NARRATIF_AUTRE = 'Narratif Autre';  // valeur du champ narratif quand aucun narratif ne convient
+const TAILLE_LOT_CLASSEMENT = 150;        // articles classés par requête Gemini
+const LONGUEUR_TITRE_CLASSEMENT = 150;    // caractères conservés par titre
+const DELAI_CLASSEMENT_MS = 40000;        // durée maximale d'une requête Gemini pour le classement
+const BUDGET_CLASSEMENT_MS = 50000;       // durée maximale de l'étape classement
 
 let cachedDb = null;
 
@@ -294,13 +301,18 @@ async function ajouterTraductions(resultats, fin) {
   return { traduits, erreur };
 }
 
-// Cherche le jour le plus récent entièrement à jour qui n'a pas encore ses narratifs
-async function trouverJourSansNarratifs(database, jours) {
+// Cherche le jour le plus récent entièrement à jour qui n'a pas fini ses narratifs.
+// Renvoie { date, phase } : phase 'narratifs' (à générer) ou 'classement' (articles à classer), ou null.
+async function trouverJourAFinir(database, jours) {
   const aJour = jours.filter((j) => j.statut === 'a_jour'); // trié du plus récent au plus ancien
   if (aJour.length === 0) return null;
   const date = aJour[0].date;
-  const existe = await database.collection('narratifs').findOne({ _id: date }, { projection: { _id: 1 } });
-  return existe ? null : date;
+  const doc = await database
+    .collection('narratifs')
+    .findOne({ _id: date }, { projection: { _id: 1, classe: 1 } });
+  if (!doc) return { date, phase: 'narratifs' };
+  if (!doc.classe) return { date, phase: 'classement' };
+  return null;
 }
 
 // Demande à Gemini les 5 narratifs principaux du jour (revue de presse condensée)
@@ -405,6 +417,7 @@ async function genererNarratifs(database, date) {
           cree_le: new Date(),
           modele: MODELE,
           nb_articles: articles.length,
+          classe: narratifs.length === 0, // rien à classer s'il n'y a pas de narratifs
           narratifs
         }
       },
@@ -415,6 +428,133 @@ async function genererNarratifs(database, date) {
   } catch (e) {
     console.error('Narratifs non générés :', e.message);
     return { nombre: 0, erreur: e.message };
+  }
+}
+
+// Classe un groupe d'articles dans les narratifs : renvoie une liste de nombres (0 = aucun narratif, 1 à N)
+async function classerLot(lot, narratifs, fin) {
+  const listeNarratifs = narratifs.map((n, i) => `${i + 1}. ${n.texte}`).join('\n');
+  const lignes = lot
+    .map((art, i) => {
+      const titre = couper(art.titre_fr || art.titre, LONGUEUR_TITRE_CLASSEMENT);
+      return `${i + 1}. ${titre} (${art.source || 'source inconnue'})`;
+    })
+    .join('\n');
+
+  const prompt =
+    "Tu es un analyste de veille médiatique. Voici les narratifs du jour, numérotés :\n" +
+    listeNarratifs + "\n\n" +
+    "Pour chacune des publications numérotées ci-dessous, indique le numéro du narratif auquel elle se rattache " +
+    `(de 1 à ${narratifs.length}), ou 0 si elle ne se rattache à aucun de ces narratifs. ` +
+    "Une publication se rattache à un narratif seulement si elle le raconte ou le reprend clairement. " +
+    "Les titres peuvent être en français, en anglais, en roumain ou en russe. " +
+    `Réponds uniquement par un tableau JSON de ${lot.length} nombres entiers, dans l'ordre des publications, ` +
+    "par exemple [0,3,1]. Aucun autre texte.\n\n" +
+    lignes;
+
+  let reflexionBasse = true;
+  let derniereErreur = null;
+
+  for (let essai = 1; essai <= 2; essai++) {
+    const reste = fin - Date.now();
+    if (reste < 5000) break;
+
+    try {
+      const data = await appelGemini(prompt, Math.min(DELAI_CLASSEMENT_MS, reste), reflexionBasse, true);
+      const parts =
+        (data.candidates && data.candidates[0] && data.candidates[0].content &&
+          data.candidates[0].content.parts) || [];
+      const texte = parts.map((p) => p.text || '').join('');
+
+      let liste;
+      try {
+        liste = JSON.parse(texte);
+      } catch (e) {
+        const extrait = texte.match(/\[[\s\S]*\]/);
+        if (!extrait) throw new Error(`Réponse inattendue : ${texte.slice(0, 200)}`);
+        liste = JSON.parse(extrait[0]);
+      }
+
+      if (!Array.isArray(liste) || liste.length !== lot.length ||
+          !liste.every((n) => Number.isInteger(n) && n >= 0 && n <= narratifs.length)) {
+        throw new Error(`Réponse inattendue : ${texte.slice(0, 200)}`);
+      }
+      return liste;
+    } catch (e) {
+      derniereErreur = e;
+      if (e.statut === 400 && /think/i.test(e.message) && reflexionBasse) {
+        reflexionBasse = false;
+        continue;
+      }
+      if (!e.passager || essai === 2) break;
+      await pause(2000);
+    }
+  }
+
+  throw derniereErreur || new Error('Temps imparti épuisé avant la fin du classement');
+}
+
+// Classe tous les articles du jour dans les narratifs du jour (champ narratif), dans la collection
+// du jour et dans la bibliothèque. Tout ou rien : si un lot échoue, rien n'est écrit et ce sera retenté.
+async function classerArticles(database, date) {
+  try {
+    const docNarratifs = await database.collection('narratifs').findOne({ _id: date });
+    const narratifs = (docNarratifs && docNarratifs.narratifs) || [];
+    if (narratifs.length === 0) {
+      await database.collection('narratifs').updateOne({ _id: date }, { $set: { classe: true } });
+      return { nombre: 0, erreur: null };
+    }
+
+    const articles = await database
+      .collection(`${date}_rssfiltreia`)
+      .find({}, { projection: { titre: 1, titre_fr: 1, lien: 1, source: 1 } })
+      .toArray();
+
+    const lots = [];
+    for (let i = 0; i < articles.length; i += TAILLE_LOT_CLASSEMENT) {
+      lots.push(articles.slice(i, i + TAILLE_LOT_CLASSEMENT));
+    }
+
+    const fin = Date.now() + BUDGET_CLASSEMENT_MS;
+    const reponses = await Promise.allSettled(lots.map((lot) => classerLot(lot, narratifs, fin)));
+
+    const echec = reponses.find((r) => r.status === 'rejected');
+    if (echec) {
+      throw new Error(echec.reason && echec.reason.message ? echec.reason.message : String(echec.reason));
+    }
+
+    const operationsJour = [];
+    const operationsBibliotheque = [];
+    reponses.forEach((r, i) => {
+      lots[i].forEach((art, k) => {
+        const numero = r.value[k];
+        const valeur = numero === 0 ? NARRATIF_AUTRE : narratifs[numero - 1].id;
+        operationsJour.push({
+          updateOne: { filter: { _id: art._id }, update: { $set: { narratif: valeur } } }
+        });
+        operationsBibliotheque.push({
+          updateOne: {
+            filter: { _id: versBibliotheque(art, date)._id },
+            update: { $set: { narratif: valeur } }
+          }
+        });
+      });
+    });
+
+    if (operationsJour.length > 0) {
+      await database.collection(`${date}_rssfiltreia`).bulkWrite(operationsJour, { ordered: false });
+      await database.collection('bibliotheque').bulkWrite(operationsBibliotheque, { ordered: false });
+    }
+
+    await database.collection('narratifs').updateOne(
+      { _id: date },
+      { $set: { classe: true, nb_classes: operationsJour.length, classe_le: new Date() } }
+    );
+
+    return { nombre: operationsJour.length, erreur: null };
+  } catch (e) {
+    console.error('Classement non fait :', e.message);
+    return { nombre: 0, erreur: `classement des articles : ${e.message}` };
   }
 }
 
@@ -451,10 +591,10 @@ module.exports = async (req, res) => {
     const bloques = aFaire.length - traitables.length; // jours qui attendent le filtre par mots clés
 
     if (traitables.length === 0) {
-      // Plus rien à noter : on regarde si le jour le plus récent a ses narratifs
-      const jourNarratifs = await trouverJourSansNarratifs(database, etat.jours);
+      // Plus rien à noter : on regarde si le jour le plus récent a fini ses narratifs
+      const aFinir = await trouverJourAFinir(database, etat.jours);
 
-      if (!jourNarratifs) {
+      if (!aFinir) {
         return res.status(200).json({
           success: true,
           termine: true,
@@ -470,18 +610,36 @@ module.exports = async (req, res) => {
           success: true,
           termine: false,
           occupe: true,
-          jour: jourNarratifs,
+          jour: aFinir.date,
           message: 'Mise à jour déjà en cours'
         });
       }
 
-      const rapport = await genererNarratifs(database, jourNarratifs);
+      if (aFinir.phase === 'narratifs') {
+        const rapport = await genererNarratifs(database, aFinir.date);
+        // Si des narratifs ont été générés, un dernier appel classera les articles : on ne termine pas encore
+        const suite = !rapport.erreur && rapport.nombre > 0;
+        return res.status(200).json({
+          success: true,
+          termine: !suite,
+          narratifs_a_generer: suite,
+          jour: aFinir.date,
+          narratifs_generes: rapport.nombre,
+          erreur_narratifs: rapport.erreur,
+          jours_a_traiter: 0,
+          jours_bloques: bloques,
+          message: suite ? 'Classement des articles à faire' : 'Base de donnée à jour'
+        });
+      }
+
+      // Phase classement : chaque article du jour reçoit son narratif
+      const classement = await classerArticles(database, aFinir.date);
       return res.status(200).json({
         success: true,
         termine: true,
-        jour: jourNarratifs,
-        narratifs_generes: rapport.nombre,
-        erreur_narratifs: rapport.erreur,
+        jour: aFinir.date,
+        articles_classes: classement.nombre,
+        erreur_narratifs: classement.erreur,
         jours_a_traiter: 0,
         jours_bloques: bloques,
         message: 'Base de donnée à jour'
