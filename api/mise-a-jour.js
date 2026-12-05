@@ -22,6 +22,14 @@ const LONGUEUR_TRADUCTION = 400;  // caractères de l'article envoyés à Gemini
 const LONGUEUR_EXTRAIT_FR = 300;  // caractères conservés pour l'extrait traduit
 const DUREE_VERROU_MS = 60000;    // durée du verrou (libéré dès la fin du travail)
 
+// Narratifs du jour
+const NB_NARRATIFS = 5;               // nombre de narratifs demandés à Gemini
+const MAX_TITRES_NARRATIFS = 400;     // titres envoyés à Gemini (les articles favorables et défavorables d'abord)
+const LONGUEUR_TITRE_NARRATIFS = 150; // caractères conservés par titre
+const MIN_ARTICLES_NARRATIFS = 5;     // en dessous, pas de narratifs ce jour-là
+const DELAI_NARRATIFS_MS = 45000;     // durée maximale d'une requête Gemini pour les narratifs
+const BUDGET_NARRATIFS_MS = 55000;    // durée maximale de l'étape narratifs
+
 let cachedDb = null;
 
 async function connectDB() {
@@ -286,6 +294,130 @@ async function ajouterTraductions(resultats, fin) {
   return { traduits, erreur };
 }
 
+// Cherche le jour le plus récent entièrement à jour qui n'a pas encore ses narratifs
+async function trouverJourSansNarratifs(database, jours) {
+  const aJour = jours.filter((j) => j.statut === 'a_jour'); // trié du plus récent au plus ancien
+  if (aJour.length === 0) return null;
+  const date = aJour[0].date;
+  const existe = await database.collection('narratifs').findOne({ _id: date }, { projection: { _id: 1 } });
+  return existe ? null : date;
+}
+
+// Demande à Gemini les 5 narratifs principaux du jour (revue de presse condensée)
+async function demanderNarratifs(articles, fin) {
+  // Les articles favorables et défavorables d'abord, puis les neutres, dans la limite fixée
+  const tries = [...articles].sort((a, b) => Math.abs(b.favorable || 0) - Math.abs(a.favorable || 0));
+  const retenus = tries.slice(0, MAX_TITRES_NARRATIFS);
+
+  const lignes = retenus
+    .map((art, i) => {
+      const note = art.favorable === 1 ? '+1' : art.favorable === -1 ? '-1' : '0';
+      const titre = couper(art.titre_fr || art.titre, LONGUEUR_TITRE_NARRATIFS);
+      return `${i + 1}. [${note}] ${titre} (${art.source || 'source inconnue'})`;
+    })
+    .join('\n');
+
+  const prompt =
+    "Tu es un analyste de veille médiatique. Voici les titres des publications du jour, " +
+    "chacune précédée de sa note : +1 (favorable), -1 (défavorable) ou 0 (neutre) envers " +
+    "les armées françaises, la coalition européenne, la France (président et gouvernement inclus) " +
+    "et les intérêts français. Les titres peuvent être en français, en anglais, en roumain ou en russe.\n\n" +
+    `Dégage les ${NB_NARRATIFS} narratifs principaux du jour : un narratif est un message ou une histoire ` +
+    "que plusieurs publications racontent ou répètent, par exemple « la France s'enlise militairement en Roumanie ». " +
+    "Rédige chaque narratif en français, en une phrase claire et courte (150 caractères au plus), " +
+    "sans citer de numéro de publication. " +
+    "Donne à chaque narratif une note : 1 s'il est favorable à la France ou à ses intérêts, " +
+    "-1 s'il leur est hostile, 0 s'il est neutre. " +
+    "Classe-les du plus répandu au moins répandu. " +
+    `Réponds uniquement par un tableau JSON de ${NB_NARRATIFS} objets de la forme ` +
+    '{"texte":"...","note":-1}. Aucun autre texte.\n\n' +
+    lignes;
+
+  let reflexionBasse = true;
+  let derniereErreur = null;
+
+  for (let essai = 1; essai <= 2; essai++) {
+    const reste = fin - Date.now();
+    if (reste < 5000) break;
+
+    try {
+      const data = await appelGemini(prompt, Math.min(DELAI_NARRATIFS_MS, reste), reflexionBasse, true);
+      const parts =
+        (data.candidates && data.candidates[0] && data.candidates[0].content &&
+          data.candidates[0].content.parts) || [];
+      const texte = parts.map((p) => p.text || '').join('');
+
+      let liste;
+      try {
+        liste = JSON.parse(texte);
+      } catch (e) {
+        const extrait = texte.match(/\[[\s\S]*\]/);
+        if (!extrait) throw new Error(`Réponse inattendue : ${texte}`);
+        liste = JSON.parse(extrait[0]);
+      }
+
+      if (!Array.isArray(liste) || liste.length === 0 ||
+          !liste.every((n) => n && typeof n.texte === 'string' && n.texte.trim() !== '' &&
+            [-1, 0, 1].includes(n.note))) {
+        throw new Error(`Réponse inattendue : ${texte}`);
+      }
+      return liste.slice(0, NB_NARRATIFS).map((n) => ({ texte: n.texte.trim(), note: n.note }));
+    } catch (e) {
+      derniereErreur = e;
+      if (e.statut === 400 && /think/i.test(e.message) && reflexionBasse) {
+        reflexionBasse = false;
+        continue;
+      }
+      if (!e.passager || essai === 2) break;
+      await pause(2000);
+    }
+  }
+
+  throw derniereErreur || new Error('Temps imparti épuisé avant la fin des narratifs');
+}
+
+// Génère et enregistre les narratifs d'un jour (collection narratifs, un document par jour).
+// Un échec ne bloque rien : il est signalé et sera retenté à la prochaine mise à jour.
+async function genererNarratifs(database, date) {
+  try {
+    const articles = await database
+      .collection(`${date}_rssfiltreia`)
+      .find({}, { projection: { titre: 1, titre_fr: 1, source: 1, favorable: 1 } })
+      .toArray();
+
+    let narratifs = [];
+    if (articles.length >= MIN_ARTICLES_NARRATIFS) {
+      const liste = await demanderNarratifs(articles, Date.now() + BUDGET_NARRATIFS_MS);
+      narratifs = liste.map((n, i) => ({
+        id: `${date}_Narratif${i + 1}`,
+        texte: n.texte,
+        note: n.note
+      }));
+    }
+
+    // Un seul document par jour ; un document déjà présent n'est jamais écrasé
+    await database.collection('narratifs').updateOne(
+      { _id: date },
+      {
+        $setOnInsert: {
+          _id: date,
+          jour: date,
+          cree_le: new Date(),
+          modele: MODELE,
+          nb_articles: articles.length,
+          narratifs
+        }
+      },
+      { upsert: true }
+    );
+
+    return { nombre: narratifs.length, erreur: null };
+  } catch (e) {
+    console.error('Narratifs non générés :', e.message);
+    return { nombre: 0, erreur: e.message };
+  }
+}
+
 module.exports = async (req, res) => {
   // Gestion CORS : seul le site de la Chouette est autorisé
   res.setHeader('Cache-Control', 'no-store');
@@ -319,9 +451,37 @@ module.exports = async (req, res) => {
     const bloques = aFaire.length - traitables.length; // jours qui attendent le filtre par mots clés
 
     if (traitables.length === 0) {
+      // Plus rien à noter : on regarde si le jour le plus récent a ses narratifs
+      const jourNarratifs = await trouverJourSansNarratifs(database, etat.jours);
+
+      if (!jourNarratifs) {
+        return res.status(200).json({
+          success: true,
+          termine: true,
+          jours_a_traiter: 0,
+          jours_bloques: bloques,
+          message: 'Base de donnée à jour'
+        });
+      }
+
+      verrouPris = await prendreVerrou(database);
+      if (!verrouPris) {
+        return res.status(200).json({
+          success: true,
+          termine: false,
+          occupe: true,
+          jour: jourNarratifs,
+          message: 'Mise à jour déjà en cours'
+        });
+      }
+
+      const rapport = await genererNarratifs(database, jourNarratifs);
       return res.status(200).json({
         success: true,
         termine: true,
+        jour: jourNarratifs,
+        narratifs_generes: rapport.nombre,
+        erreur_narratifs: rapport.erreur,
         jours_a_traiter: 0,
         jours_bloques: bloques,
         message: 'Base de donnée à jour'
@@ -406,9 +566,11 @@ module.exports = async (req, res) => {
     const restantJour = manquants.length - resultats.length;
     const joursRestants = traitables.length - (restantJour === 0 ? 1 : 0);
 
+    // Quand tout est noté, un dernier appel génère les narratifs du jour : on ne termine pas encore
     return res.status(200).json({
       success: true,
-      termine: joursRestants === 0,
+      termine: false,
+      narratifs_a_generer: joursRestants === 0,
       jour: jour.date,
       notes_ajoutes: resultats.length,
       traduits: traduction.traduits,
